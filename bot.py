@@ -605,6 +605,7 @@ async def home() -> str:
     return HOME
 
 
-@app.get("/health")
-async def health() -> dict:
+@app.api_route("/", methods=["GET", "HEAD"])
+async def root():
     return {"status": "ok"}
+  
