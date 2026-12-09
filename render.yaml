@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: samsara-telegram-bot
+    runtime: python
+    plan: starter            # tekin reja uxlab qoladi, video tekshiruvi to'xtaydi
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn bot:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    numInstances: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: SAMSARA_API_TOKEN
+        sync: false
+      - key: SAMSARA_WEBHOOK_SECRET
+        sync: false
+      - key: SAMSARA_REGION
+        value: us
+      - key: DISPLAY_TIMEZONE
+        value: America/Chicago

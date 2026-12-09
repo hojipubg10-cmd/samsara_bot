@@ -1,0 +1,46 @@
+{
+  "data": {
+    "media": [
+      {
+        "vehicleId": "494123",
+        "startTime": "2026-11-09T02:31:50Z",
+        "endTime": "2026-11-09T02:32:20Z",
+        "input": "dashcamForwardFacing",
+        "mediaType": "videoHighRes",
+        "triggerReason": "videoRetrieval",
+        "availableAtTime": "2026-11-09T02:40:00Z",
+        "urlInfo": {"url": "https://sample.samsara-media.example/road.mp4?X-Amz-Signature=abc", "urlExpiryTime": "2026-11-09T10:40:00Z"}
+      },
+      {
+        "vehicleId": "494123",
+        "startTime": "2026-11-09T02:31:50Z",
+        "endTime": "2026-11-09T02:32:20Z",
+        "input": "dashcamInwardFacing",
+        "mediaType": "videoHighRes",
+        "triggerReason": "videoRetrieval",
+        "availableAtTime": "2026-11-09T02:40:05Z",
+        "urlInfo": {"url": "https://sample.samsara-media.example/cab.mp4?X-Amz-Signature=def", "urlExpiryTime": "2026-11-09T10:40:05Z"}
+      },
+      {
+        "vehicleId": "494123",
+        "startTime": "2026-11-09T02:31:50Z",
+        "endTime": "2026-11-09T02:31:50Z",
+        "input": "dashcamForwardFacing",
+        "mediaType": "image",
+        "triggerReason": "videoRetrieval",
+        "availableAtTime": "2026-11-09T02:40:00Z",
+        "urlInfo": {"url": "https://sample.samsara-media.example/still.jpg", "urlExpiryTime": "2026-11-09T10:40:00Z"}
+      },
+      {
+        "vehicleId": "494124",
+        "startTime": "2026-11-09T01:00:00Z",
+        "endTime": "2026-11-09T01:01:00Z",
+        "input": "dashcamForwardFacing",
+        "mediaType": "hyperlapse",
+        "triggerReason": "api",
+        "availableAtTime": "2026-11-09T02:41:00Z"
+      }
+    ]
+  },
+  "pagination": {"endCursor": "", "hasNextPage": false}
+}

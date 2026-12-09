@@ -18,3 +18,4 @@ Bazasi yo'q, admin paneli yo'q, botga yozilgan xabarlarga javob bermaydi.
 ## Testlar
     pip install pytest && python -m pytest tests
 # samsara_bot
+# samsara_bot
