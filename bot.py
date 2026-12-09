@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
 
 try:  # lokal ishlatganda .env faylni o'qiydi; Render'da kerak emas
     from dotenv import load_dotenv
@@ -488,6 +489,16 @@ async def watch_videos(app: FastAPI) -> None:
         await asyncio.sleep(s.poll_seconds)
 
 
+async def keep_alive(url: str, http: httpx.AsyncClient) -> None:
+    """Render tekin rejasi 15 daqiqa so'rovsiz qolsa uxlaydi. O'z manzilimizga har 10 daqiqada so'rov yuboramiz."""
+    while True:
+        await asyncio.sleep(600)
+        try:
+            await http.get(url.rstrip("/") + "/health")
+        except httpx.HTTPError as exc:
+            log.warning("keep-alive so'rovi o'tmadi: %s", type(exc).__name__)
+
+
 # ----------------------------------------------------------------- ilova
 def need(name: str) -> str:
     v = os.environ.get(name, "").strip()
@@ -520,13 +531,19 @@ async def lifespan(app: FastAPI):
     task = None
     if s.poll_seconds > 0:
         task = asyncio.create_task(watch_videos(app), name="video-watcher")
+    # Render o'zi RENDER_EXTERNAL_URL beradi. O'chirish uchun KEEP_ALIVE=0
+    ping_url = os.environ.get("KEEP_ALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    ping_task = None
+    if ping_url and os.environ.get("KEEP_ALIVE", "1") != "0":
+        ping_task = asyncio.create_task(keep_alive(ping_url, http), name="keep-alive")
     if not await s.tg.send("✅ Samsara bot ishga tushdi"):
         log.error("Kanalga yozib bo'lmadi: TELEGRAM_CHAT_ID to'g'rimi va bot kanalda admin (xabar yozish huquqi bilan)mi?")
     try:
         yield
     finally:
-        if task:
-            task.cancel()
+        for t in (task, ping_task):
+            if t:
+                t.cancel()
         await http.aclose()
 
 
@@ -575,7 +592,19 @@ async def samsara_webhook(
     return Response('{"status":"accepted"}', media_type="application/json")
 
 
-@app.get("/")
+HOME = (
+    "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>Samsara bot</title></head>"
+    "<body style='font-family:sans-serif;text-align:center;margin-top:20vh'>"
+    "<h1>Samsara bot ishlayapti ✅</h1><p>Xabarlar Telegram kanalga yuboriladi.</p></body></html>"
+)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home() -> str:
+    return HOME
+
+
 @app.get("/health")
 async def health() -> dict:
     return {"status": "ok"}
