@@ -145,11 +145,12 @@ def verify_signature(secret_b64: str, timestamp: str | None, signature: str | No
 # ----------------------------------------------------------------- Telegram
 class Telegram:
     def __init__(self, token: str, chat_id: str, http: httpx.AsyncClient):
-        self.url = f"https://api.telegram.org/bot{token}/sendMessage"
+        self.api = f"https://api.telegram.org/bot{token}"
+        self.url = self.api + "/sendMessage"
         self.chat_id = chat_id
         self.http = http
 
-    async def send(self, text: str) -> bool:
+    async def send(self, text: str, chat_id: str | int | None = None) -> bool:
         # Telegram limiti 4096 belgi: uzun xabar qatorlar bo'yicha bo'linadi
         chunks, cur = [], ""
         for line in text.split("\n"):
@@ -159,11 +160,11 @@ class Telegram:
             else:
                 cur = f"{cur}\n{line}" if cur else line
         chunks.append(cur)
-        return all([await self._send_one(c) for c in chunks])
+        return all([await self._send_one(c, chat_id) for c in chunks])
 
-    async def _send_one(self, text: str) -> bool:
+    async def _send_one(self, text: str, chat_id: str | int | None = None) -> bool:
         payload = {
-            "chat_id": self.chat_id,
+            "chat_id": chat_id if chat_id is not None else self.chat_id,
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
@@ -475,6 +476,7 @@ async def watch_videos(app: FastAPI) -> None:
             for i in range(0, len(ids), 20):  # Samsara: bir so'rovda 20 tagacha mashina
                 for w_start, w_end in windows(now, s.lookback_hours):
                     items += await s.sam.media(ids[i : i + 20], w_start, w_end, s.reasons, cursor - overlap)
+            await mark_ok(s)
             if await send_media(items, s.sam, s.tg, s.tz, s.seen_media):
                 cursor = now
             log.info("Video tekshiruvi: %d mashina, %d klip", len(ids), len(items))
@@ -484,9 +486,110 @@ async def watch_videos(app: FastAPI) -> None:
             log.error("Video tekshiruvi xatosi: %s", exc)
             if exc.status in (401, 403):
                 log.error("Token ruxsati yetmaydi: 'Read Media Retrieval' va 'Read Vehicles' kerak")
+            await mark_fail(s, exc)
         except Exception:
             log.exception("Video tekshiruvi kutilmagan xato")
         await asyncio.sleep(s.poll_seconds)
+
+
+class Health:
+    """Samsara bilan aloqa holati."""
+
+    def __init__(self) -> None:
+        self.checked = False  # kamida bir marta muvaffaqiyatli so'rov bo'lganmi
+        self.fail = 0  # ketma-ket xatolar soni
+        self.error: str | None = None
+        self.alerted = False  # kanalga ogohlantirish yuborilganmi
+
+
+async def mark_ok(s: Any) -> None:
+    h = s.health
+    h.checked, h.fail, h.error = True, 0, None
+    if h.alerted and await s.tg.send("✅ <b>Samsara bilan aloqa tiklandi.</b> Bot yana ma'lumot olyapti."):
+        h.alerted = False
+
+
+async def mark_fail(s: Any, exc: SamsaraError) -> None:
+    h = s.health
+    h.fail += 1
+    h.error = str(exc)[:200]
+    bad_token = exc.status in (401, 403)
+    # Token xato bo'lsa darrov, boshqa xatolarda 3 marta ketma-ket (~3 daqiqa) bo'lsa xabar beramiz
+    if h.alerted or not (bad_token or h.fail >= 3):
+        return
+    reason = "Samsara tokeni noto'g'ri yoki ruxsati yetmaydi." if bad_token else "Samsara javob bermayapti yoki aloqa uzilgan."
+    text = (
+        "⚠️ <b>Samsara'dan ma'lumot ola olmayapman!</b>\n\n"
+        f"{reason}\nBotni va Samsara tokenini tekshiring.\n\n"
+        f"Xato: {escape(h.error)}"
+    )
+    if await s.tg.send(text):
+        h.alerted = True
+
+
+def status_text(s: Any) -> str:
+    h = s.health
+    if h.fail:
+        sam = f"⚠️ Samsara'dan ma'lumot ola olmayapman ({escape(h.error or '')})"
+    elif h.checked:
+        sam = "✅ Samsara bilan aloqa yaxshi"
+    else:
+        sam = "⏳ Samsara tekshirilmoqda"
+    return f"✅ <b>Ishlayapman</b>\n{sam}"
+
+
+async def handle_update(s: Any, update: dict, bot_username: str | None) -> None:
+    msg = update.get("message") or update.get("channel_post") or {}
+    text = (msg.get("text") or "").strip()
+    chat_id = (msg.get("chat") or {}).get("id")
+    if chat_id is None or not text.startswith("/"):
+        return
+    cmd, _, mention = text.split()[0].partition("@")
+    if mention and bot_username and mention.lower() != bot_username.lower():
+        return  # boshqa botga yozilgan buyruq
+    if cmd.lower() in ("/start", "/status"):
+        await s.tg.send(status_text(s), chat_id=chat_id)
+
+
+async def listen_commands(app: FastAPI) -> None:
+    """Telegramdan /start buyrug'ini kutadi (long polling)."""
+    s = app.state
+    api, http = s.tg.api, s.tg.http
+    username, offset = None, None
+    try:
+        await http.post(api + "/deleteWebhook")  # getUpdates ishlashi uchun webhook bo'lmasligi kerak
+        me = (await http.post(api + "/getMe")).json()
+        username = (me.get("result") or {}).get("username")
+        old = (await http.post(api + "/getUpdates", json={"offset": -1, "timeout": 0})).json().get("result") or []
+        if old:
+            offset = old[-1]["update_id"] + 1  # eski, javobsiz qolgan buyruqlarni o'tkazib yuboramiz
+    except httpx.HTTPError as exc:
+        log.warning("Telegram buyruqlarini boshlashda xato: %s", type(exc).__name__)
+    while True:
+        try:
+            params: dict[str, Any] = {"timeout": 30, "allowed_updates": ["message", "channel_post"]}
+            if offset is not None:
+                params["offset"] = offset
+            r = await http.post(api + "/getUpdates", json=params, timeout=45)
+            if r.status_code != 200:
+                # 409: deploy paytida eski nusxa hali ishlayapti, biroz kutamiz
+                log.info("getUpdates javobi %s, qayta uriniladi", r.status_code)
+                await asyncio.sleep(10)
+                continue
+            for upd in r.json().get("result") or []:
+                offset = upd["update_id"] + 1
+                try:
+                    await handle_update(s, upd, username)
+                except Exception:
+                    log.exception("Buyruqni qayta ishlashda xato")
+        except asyncio.CancelledError:
+            raise
+        except httpx.HTTPError as exc:
+            log.warning("getUpdates tarmoq xatosi: %s", type(exc).__name__)
+            await asyncio.sleep(5)
+        except Exception:
+            log.exception("Buyruqlarni tinglashda kutilmagan xato")
+            await asyncio.sleep(5)
 
 
 async def keep_alive(url: str, http: httpx.AsyncClient) -> None:
@@ -522,6 +625,7 @@ async def lifespan(app: FastAPI):
     s.tz = ZoneInfo(os.environ.get("DISPLAY_TIMEZONE", "America/Chicago"))
     s.tg = Telegram(need("TELEGRAM_BOT_TOKEN"), need("TELEGRAM_CHAT_ID"), http)
     s.sam = Samsara(need("SAMSARA_API_TOKEN"), REGIONS[region], http)
+    s.health = Health()
     s.seen_events = Seen()
     s.seen_media = Seen()
     s.poll_seconds = int(os.environ.get("VIDEO_POLL_SECONDS", "60"))
@@ -531,6 +635,9 @@ async def lifespan(app: FastAPI):
     task = None
     if s.poll_seconds > 0:
         task = asyncio.create_task(watch_videos(app), name="video-watcher")
+    cmd_task = None
+    if os.environ.get("TELEGRAM_COMMANDS", "1") != "0":  # /start ga javob berish
+        cmd_task = asyncio.create_task(listen_commands(app), name="telegram-commands")
     # Render o'zi RENDER_EXTERNAL_URL beradi. O'chirish uchun KEEP_ALIVE=0
     ping_url = os.environ.get("KEEP_ALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
     ping_task = None
@@ -541,7 +648,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        for t in (task, ping_task):
+        for t in (task, ping_task, cmd_task):
             if t:
                 t.cancel()
         await http.aclose()
@@ -600,12 +707,11 @@ HOME = (
 )
 
 
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def home() -> str:
     return HOME
 
 
-@app.api_route("/", methods=["GET", "HEAD"])
-async def root():
+@app.api_route("/health", methods=["GET", "HEAD"])
+async def health() -> dict:
     return {"status": "ok"}
-  
