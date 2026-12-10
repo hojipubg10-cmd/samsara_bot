@@ -234,19 +234,28 @@ class Samsara:
         return self._vehicles
 
     async def driver_name(self, vehicle_id: str, start: datetime, end: datetime) -> str | None:
-        params = [
+        base = [
             ("filterBy", "vehicles"),
             ("vehicleIds", vehicle_id),
             ("startTime", to_iso(start)),
             ("endTime", to_iso(end)),
         ]
-        items = [a for p in await self.pages("/fleet/driver-vehicle-assignments", params) for a in (p.get("data") or [])]
-        drivers = [a for a in items if not a.get("isPassenger") and (a.get("driver") or {}).get("name")]
-        if not drivers:
-            return None
-        drivers.sort(key=lambda a: parse_time(a.get("startTime")) or datetime.min.replace(tzinfo=timezone.utc))
-        open_ended = [a for a in drivers if not a.get("endTime")]
-        return (open_ended[-1] if open_ended else drivers[-1])["driver"]["name"]
+        # Turi ko'rsatilmasa Samsara faqat safar (trip) vaqtidagi biriktirishni beradi,
+        # shuning uchun topilmasa boshqa turlarni ham so'raymiz
+        for kind in (None, "HOS", "driverApp", "static"):
+            params = base + ([("assignmentType", kind)] if kind else [])
+            try:
+                pages = await self.pages("/fleet/driver-vehicle-assignments", params)
+            except SamsaraError as exc:
+                log.info("Biriktirish (%s) olinmadi: %s", kind or "trip", exc)
+                continue
+            items = [a for p in pages for a in (p.get("data") or [])]
+            drivers = [a for a in items if not a.get("isPassenger") and (a.get("driver") or {}).get("name")]
+            if drivers:
+                drivers.sort(key=lambda a: parse_time(a.get("startTime")) or datetime.min.replace(tzinfo=timezone.utc))
+                open_ended = [a for a in drivers if not a.get("endTime")]
+                return (open_ended[-1] if open_ended else drivers[-1])["driver"]["name"]
+        return None
 
     async def location(self, vehicle_id: str, at: datetime | None) -> dict:
         """Mashina joylashuvi. Litsenziya yoki ruxsat bo'lmasa bo'sh qaytadi."""
@@ -648,7 +657,7 @@ async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
     now = datetime.now(timezone.utc)
     driver = None
     try:
-        driver = await sam.driver_name(vid, now - timedelta(minutes=10), now)
+        driver = await sam.driver_name(vid, now - timedelta(hours=24), now)  # to'xtab turgan bo'lsa oxirgi haydovchi
     except SamsaraError as exc:
         log.info("Haydovchini topib bo'lmadi: %s", exc)
     driver = driver or (veh.get("staticAssignedDriver") or {}).get("name")
