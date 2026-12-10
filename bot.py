@@ -234,6 +234,10 @@ class Samsara:
         return self._vehicles
 
     async def driver_name(self, vehicle_id: str, start: datetime, end: datetime) -> str | None:
+        found = await self.driver_assignment(vehicle_id, start, end)
+        return found["driver"]["name"] if found else None
+
+    async def driver_assignment(self, vehicle_id: str, start: datetime, end: datetime) -> dict | None:
         base = [
             ("filterBy", "vehicles"),
             ("vehicleIds", vehicle_id),
@@ -254,7 +258,7 @@ class Samsara:
             if drivers:
                 drivers.sort(key=lambda a: parse_time(a.get("startTime")) or datetime.min.replace(tzinfo=timezone.utc))
                 open_ended = [a for a in drivers if not a.get("endTime")]
-                return (open_ended[-1] if open_ended else drivers[-1])["driver"]["name"]
+                return open_ended[-1] if open_ended else drivers[-1]
         return None
 
     async def location(self, vehicle_id: str, at: datetime | None) -> dict:
@@ -657,7 +661,12 @@ async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
     now = datetime.now(timezone.utc)
     driver = None
     try:
-        driver = await sam.driver_name(vid, now - timedelta(hours=24), now)  # to'xtab turgan bo'lsa oxirgi haydovchi
+        found = await sam.driver_assignment(vid, now - timedelta(days=7), now)
+        if found:
+            driver = found["driver"]["name"]
+            ended = parse_time(found.get("endTime"))
+            if ended and now - ended > timedelta(minutes=10):  # hozirgi emas, oldingi haydovchi
+                driver += f" (oxirgi: {ended.astimezone(tz).strftime('%m/%d')})"
     except SamsaraError as exc:
         log.info("Haydovchini topib bo'lmadi: %s", exc)
     driver = driver or (veh.get("staticAssignedDriver") or {}).get("name")
