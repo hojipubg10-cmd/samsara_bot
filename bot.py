@@ -248,22 +248,17 @@ class Samsara:
         open_ended = [a for a in drivers if not a.get("endTime")]
         return (open_ended[-1] if open_ended else drivers[-1])["driver"]["name"]
 
-    async def vehicle_stats(self, vehicle_id: str, at: datetime | None) -> dict:
-        """Yoqilg'i, DEF, coolant, akkumulyator va manzil (hodisa vaqtidagi oxirgi qiymat)."""
-        out: dict = {}
-        # Samsara bir so'rovda cheklangan sondagi turni qabul qiladi, shuning uchun ikkiga bo'lamiz
-        for types in ("fuelPercents,defLevelMilliPercent,engineCoolantTemperatureMilliC", "batteryMilliVolts,gps"):
-            params = [("vehicleIds", vehicle_id), ("types", types)]
-            if at:
-                params.append(("time", to_iso(at)))
-            try:
-                data = (await self.get("/fleet/vehicles/stats", params)).get("data") or []
-            except SamsaraError as exc:
-                log.warning("Mashina ko'rsatkichlari olinmadi: %s", exc)
-                continue
-            if data:
-                out.update(data[0])
-        return out
+    async def location(self, vehicle_id: str, at: datetime | None) -> dict:
+        """Mashina joylashuvi. Litsenziya yoki ruxsat bo'lmasa bo'sh qaytadi."""
+        params = [("vehicleIds", vehicle_id)]
+        if at:
+            params.append(("time", to_iso(at)))
+        try:
+            data = (await self.get("/fleet/vehicles/locations", params)).get("data") or []
+        except SamsaraError as exc:
+            log.info("Joylashuv olinmadi: %s", exc)
+            return {}
+        return (data[0].get("location") or {}) if data else {}
 
     async def safety_event(self, vehicle_id: str, when: datetime) -> dict | None:
         """Hodisa vaqtiga eng yaqin safety event (Context va g qiymati shundan olinadi)."""
@@ -346,7 +341,6 @@ def leaves(obj: Any, out: list[tuple[str, Any]]) -> None:
 
 
 LINE = "—" * 14
-LOW_FUEL, LOW_DEF = 25, 15  # foiz: shundan past bo'lsa qizil
 LABEL_NAMES = {"Braking": "Harsh brake", "Acceleration": "Harsh acceleration", "HarshTurn": "Harsh turn"}
 SAFETY_WORDS = ("harsh", "brak", "crash", "accel", "turn", "speed", "distract", "seat", "follow", "mobile", "drows", "collision", "safety", "rolling", "red light", "lane")
 TZ_SHORT = {"EST": "ET", "EDT": "ET", "CST": "CT", "CDT": "CT", "MST": "MT", "MDT": "MT", "PST": "PT", "PDT": "PT"}
@@ -372,40 +366,12 @@ def label_names(items: list | None) -> list[str]:
     return out
 
 
-def health_lines(stats: dict) -> list[str]:
-    def value(*keys: str) -> float | None:
-        for k in keys:
-            v = (stats.get(k) or {}).get("value")
-            if isinstance(v, (int, float)):
-                return v
-        return None
-
-    def row(bad: bool, name: str, text: str) -> str:
-        return f"{'🔴' if bad else '🟢'} <b>{name}:</b> {text}"
-
-    rows = []
-    fuel = value("fuelPercent", "fuelPercents")
-    if fuel is not None:
-        rows.append(row(fuel <= LOW_FUEL, "Fuel", f"{fuel:.0f}%"))
-    def_level = value("defLevelMilliPercent")
-    if def_level is not None:
-        rows.append(row(def_level <= LOW_DEF * 1000, "DEF", f"{def_level / 1000:.0f}%"))
-    coolant = value("engineCoolantTemperatureMilliC")
-    if coolant is not None:
-        f = coolant / 1000 * 9 / 5 + 32
-        rows.append(row(f >= 225, "Coolant", f"{f:.0f}°F"))
-    battery = value("batteryMilliVolts")
-    if battery is not None:
-        rows.append(row(battery < 12000, "Battery", f"{battery / 1000:.1f}V"))
-    return ["", "🧰 <b>VEHICLE HEALTH</b>", LINE, "", *rows] if rows else []
-
-
 def build_card(
     title: str,
     vehicle_name: str | None,
     when: datetime | None,
     tz: ZoneInfo,
-    stats: dict,
+    gps: dict,
     safety: dict | None,
     position: tuple[float, float] | None = None,
     details: list[str] | None = None,
@@ -422,7 +388,6 @@ def build_card(
     if when:
         lines.append(f"🕒 <b>Time:</b> <i>{event_time(when, tz)}</i>")
 
-    gps = stats.get("gps") or {}
     place = safety.get("location") or {}
     address = (gps.get("reverseGeo") or {}).get("formattedLocation")
     if not address and isinstance(place.get("address"), dict):
@@ -446,7 +411,6 @@ def build_card(
     if info:
         lines.append(f"🔎 <b>Details:</b> <i>{escape('; '.join(info))}</i>")
 
-    lines += health_lines(stats)
     lines += extra or []
     lines += ["", "<i>Source: Samsara</i>"]
     return "\n".join(lines)
@@ -470,7 +434,7 @@ async def build_event_message(payload: dict, sam: Samsara, tz: ZoneInfo) -> str:
     vehicle_name = v.get("name")
 
     driver = (found.get("driver") or {}).get("name")
-    stats: dict = {}
+    gps: dict = {}
     safety: dict | None = None
     if vehicle_id:
         if not driver:
@@ -490,14 +454,14 @@ async def build_event_message(payload: dict, sam: Samsara, tz: ZoneInfo) -> str:
             if safety is None:  # Samsara'da event biroz kechikib paydo bo'lishi mumkin
                 await asyncio.sleep(20)
                 safety = await sam.safety_event(vehicle_id, when)
-        stats = await sam.vehicle_stats(vehicle_id, when)
+        gps = await sam.location(vehicle_id, when)
 
     details = descriptions[1:]
     if event_type != "AlertIncident":
         extras: list[tuple[str, Any]] = []
         leaves(data, extras)
         details = [f"{humanize(k)}: {str(val)[:150]}" for k, val in extras[:12]]
-    return build_card(title, vehicle_name, when, tz, stats, safety, find_latlon(data), details, driver=driver)
+    return build_card(title, vehicle_name, when, tz, gps, safety, find_latlon(data), details, driver=driver)
 
 
 def group_media(items: list[dict]) -> list[list[dict]]:
@@ -524,7 +488,7 @@ def camera_name(m: dict) -> str:
 
 
 def build_video_message(
-    group: list[dict], vehicle_name: str | None, tz: ZoneInfo, stats: dict | None = None, safety: dict | None = None,
+    group: list[dict], vehicle_name: str | None, tz: ZoneInfo, gps: dict | None = None, safety: dict | None = None,
     driver: str | None = None,
 ) -> str:
     start = parse_time(group[0].get("startTime"))
@@ -544,7 +508,7 @@ def build_video_message(
     if expiry:
         lines.append(f"⌛ {L['expires']}: {fmt_time(expiry, tz)} ({expiry.astimezone(tz).strftime('%m/%d')})")
     title = titles[0] if titles else "Video"
-    return build_card(title, vehicle_name, start, tz, stats or {}, safety, extra=lines, driver=driver)
+    return build_card(title, vehicle_name, start, tz, gps or {}, safety, extra=lines, driver=driver)
 
 
 # ----------------------------------------------------------------- video kuzatuvchi
@@ -573,7 +537,7 @@ async def send_media(items: list[dict], sam: Samsara, tg: Telegram, tz: ZoneInfo
         vid = str(new[0].get("vehicleId"))
         veh = vehicles.get(vid) or {}
         start = parse_time(new[0].get("startTime"))
-        stats = await sam.vehicle_stats(vid, start)
+        gps = await sam.location(vid, start)
         end = parse_time(new[0].get("endTime"))
         driver = None
         if start and end:
@@ -585,7 +549,7 @@ async def send_media(items: list[dict], sam: Samsara, tg: Telegram, tz: ZoneInfo
         safety = None
         if start and any(m.get("triggerReason") == "safetyEvent" for m in new):
             safety = await sam.safety_event(vid, start)
-        if await tg.send(build_video_message(new, veh.get("name"), tz, stats, safety, driver)):
+        if await tg.send(build_video_message(new, veh.get("name"), tz, gps, safety, driver)):
             for m in new:
                 seen.add(media_key(m))
         else:
@@ -624,7 +588,7 @@ async def watch_videos(app: FastAPI) -> None:
 
 # ----------------------------------------------------------------- kunlik hisobot va /unit
 async def build_report(sam: Samsara, tz: ZoneInfo, now: datetime | None = None) -> str:
-    """Oxirgi 24 soat: hodisalar, haydovchilar va yoqilg'isi / DEF kam mashinalar."""
+    """Oxirgi 24 soat: hodisalar va haydovchilar."""
     now = now or datetime.now(timezone.utc)
     lines = ["📊 <b>KUNLIK HISOBOT</b>", LINE, f"<i>Oxirgi 24 soat, {event_time(now, tz)}</i>", ""]
     try:
@@ -647,23 +611,6 @@ async def build_report(sam: Samsara, tz: ZoneInfo, now: datetime | None = None) 
         log.warning("Hisobot: hodisalar olinmadi: %s", exc)
         lines.append("⚠️ Hodisalarni olib bo'lmadi")
 
-    try:
-        pages = await sam.pages("/fleet/vehicles/stats", [("types", "fuelPercents,defLevelMilliPercent")])
-        low = []
-        for v in (v for p in pages for v in (p.get("data") or [])):
-            fuel = (v.get("fuelPercent") or v.get("fuelPercents") or {}).get("value")
-            def_level = (v.get("defLevelMilliPercent") or {}).get("value")
-            bad = []
-            if fuel is not None and fuel <= LOW_FUEL:
-                bad.append(f"Fuel {fuel:.0f}%")
-            if def_level is not None and def_level <= LOW_DEF * 1000:
-                bad.append(f"DEF {def_level / 1000:.0f}%")
-            if bad:
-                low.append(f"• {escape(str(v.get('name') or v.get('id')))}: {', '.join(bad)}")
-        lines += ["", "⛽ <b>Yoqilg'i / DEF kam:</b>", *(sorted(low) or ["• Yo'q"])]
-    except SamsaraError as exc:
-        log.warning("Hisobot: ko'rsatkichlar olinmadi: %s", exc)
-        lines += ["", "⚠️ Yoqilg'i va DEF ma'lumotini olib bo'lmadi"]
     return "\n".join(lines)
 
 
@@ -705,8 +652,7 @@ async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
     except SamsaraError as exc:
         log.info("Haydovchini topib bo'lmadi: %s", exc)
     driver = driver or (veh.get("staticAssignedDriver") or {}).get("name")
-    stats = await sam.vehicle_stats(vid, None)
-    gps = stats.get("gps") or {}
+    gps = await sam.location(vid, None)
 
     lines = [f"🚛 <b>Unit:</b> <u>{escape(str(veh.get('name')))}</u>"]
     lines.append(f"👤 <b>Driver:</b> <i>{escape(driver or 'nomaʼlum')}</i>")
@@ -716,12 +662,12 @@ async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
         lines.append(f'📍 <b>Location:</b> <a href="https://www.google.com/maps?q={pos[0]},{pos[1]}">{escape(address or "Xarita")}</a>')
     elif address:
         lines.append(f"📍 <b>Location:</b> <i>{escape(address)}</i>")
-    if isinstance(gps.get("speedMilesPerHour"), (int, float)):
-        lines.append(f"🏎 <b>Speed:</b> {gps['speedMilesPerHour']:.0f} mph")
+    if isinstance(gps.get("speed"), (int, float)):
+        lines.append(f"🏎 <b>Speed:</b> {gps['speed']:.0f} mph")
     seen_at = parse_time(gps.get("time"))
     if seen_at:
         lines.append(f"🕒 <b>Updated:</b> <i>{event_time(seen_at, tz)}</i>")
-    return "\n".join(lines + health_lines(stats))
+    return "\n".join(lines)
 
 
 def chat_allowed(s: Any, chat: dict) -> bool:
