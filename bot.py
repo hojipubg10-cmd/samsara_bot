@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -38,16 +38,9 @@ except ImportError:
 
 log = logging.getLogger("bot")
 
-# Xabardagi yozuvlarni shu yerdan o'zgartirsangiz bo'ladi
+# Video qismidagi yozuvlar
 L = {
-    "vehicle": "Mashina",
-    "driver": "Haydovchi",
-    "time": "Vaqt",
-    "date": "Sana",
-    "place": "Joy",
-    "map": "Xaritada ochish",
     "video": "Video",
-    "source": "Sabab",
     "expires": "Havola amal qiladi",
     "no_link": "Video yuklandi, lekin havola berilmadi",
 }
@@ -85,17 +78,6 @@ def to_iso(dt: datetime) -> str:
 
 def fmt_time(dt: datetime, tz: ZoneInfo) -> str:
     return dt.astimezone(tz).strftime("%I:%M:%S %p %Z").lstrip("0")
-
-
-def fmt_date(dt: datetime, tz: ZoneInfo) -> str:
-    return dt.astimezone(tz).strftime("%m/%d/%Y")
-
-
-def vehicle_label(name: str | None) -> str | None:
-    if not name:
-        return None
-    name = str(name).strip()
-    return f"#{name}" if name.isdigit() else name
 
 
 def humanize(key: str) -> str:
@@ -266,6 +248,43 @@ class Samsara:
         open_ended = [a for a in drivers if not a.get("endTime")]
         return (open_ended[-1] if open_ended else drivers[-1])["driver"]["name"]
 
+    async def vehicle_stats(self, vehicle_id: str, at: datetime | None) -> dict:
+        """Yoqilg'i, DEF, coolant, akkumulyator va manzil (hodisa vaqtidagi oxirgi qiymat)."""
+        out: dict = {}
+        # Samsara bir so'rovda cheklangan sondagi turni qabul qiladi, shuning uchun ikkiga bo'lamiz
+        for types in ("fuelPercents,defLevelMilliPercent,engineCoolantTemperatureMilliC", "batteryMilliVolts,gps"):
+            params = [("vehicleIds", vehicle_id), ("types", types)]
+            if at:
+                params.append(("time", to_iso(at)))
+            try:
+                data = (await self.get("/fleet/vehicles/stats", params)).get("data") or []
+            except SamsaraError as exc:
+                log.warning("Mashina ko'rsatkichlari olinmadi: %s", exc)
+                continue
+            if data:
+                out.update(data[0])
+        return out
+
+    async def safety_event(self, vehicle_id: str, when: datetime) -> dict | None:
+        """Hodisa vaqtiga eng yaqin safety event (Context va g qiymati shundan olinadi)."""
+        params = [
+            ("assetIds", vehicle_id),
+            ("startTime", to_iso(when - timedelta(minutes=2))),
+            ("endTime", to_iso(when + timedelta(minutes=2))),
+            ("queryByTimeField", "createdAtTime"),
+        ]
+        try:
+            events = (await self.get("/safety-events/stream", params)).get("data") or []
+        except SamsaraError as exc:
+            log.warning("Safety event olinmadi: %s", exc)
+            return None
+
+        def distance(e: dict) -> float:
+            t = parse_time(e.get("startMs") or e.get("createdAtTime"))
+            return abs((t - when).total_seconds()) if t else float("inf")
+
+        return min(events, key=distance) if events else None
+
     async def media(
         self, vehicle_ids: list[str], start: datetime, end: datetime, reasons: list[str], after: datetime
     ) -> list[dict]:
@@ -326,6 +345,113 @@ def leaves(obj: Any, out: list[tuple[str, Any]]) -> None:
             leaves(x, out)
 
 
+LINE = "—" * 14
+LOW_FUEL, LOW_DEF = 25, 15  # foiz: shundan past bo'lsa qizil
+LABEL_NAMES = {"Braking": "Harsh brake", "Acceleration": "Harsh acceleration", "HarshTurn": "Harsh turn"}
+SAFETY_WORDS = ("harsh", "brak", "crash", "accel", "turn", "speed", "distract", "seat", "follow", "mobile", "drows", "collision", "safety", "rolling", "red light", "lane")
+TZ_SHORT = {"EST": "ET", "EDT": "ET", "CST": "CT", "CDT": "CT", "MST": "MT", "MDT": "MT", "PST": "PT", "PDT": "PT"}
+
+
+def event_time(dt: datetime, tz: ZoneInfo) -> str:
+    local = dt.astimezone(tz)
+    zone = local.strftime("%Z")
+    return local.strftime("%I:%M %p %m/%d/%Y ").lstrip("0") + TZ_SHORT.get(zone, zone)
+
+
+def label_names(items: list | None) -> list[str]:
+    """behaviorLabels / contextLabels -> o'qiladigan nomlar."""
+    out = []
+    for item in items or []:
+        if isinstance(item, dict):
+            raw = item.get("name") or item.get("label")
+        else:
+            raw = item
+        if raw:
+            name = str(raw).removeprefix("Context")
+            out.append(LABEL_NAMES.get(name, humanize(name)))
+    return out
+
+
+def health_lines(stats: dict) -> list[str]:
+    def value(*keys: str) -> float | None:
+        for k in keys:
+            v = (stats.get(k) or {}).get("value")
+            if isinstance(v, (int, float)):
+                return v
+        return None
+
+    def row(bad: bool, name: str, text: str) -> str:
+        return f"{'🔴' if bad else '🟢'} <b>{name}:</b> {text}"
+
+    rows = []
+    fuel = value("fuelPercent", "fuelPercents")
+    if fuel is not None:
+        rows.append(row(fuel <= LOW_FUEL, "Fuel", f"{fuel:.0f}%"))
+    def_level = value("defLevelMilliPercent")
+    if def_level is not None:
+        rows.append(row(def_level <= LOW_DEF * 1000, "DEF", f"{def_level / 1000:.0f}%"))
+    coolant = value("engineCoolantTemperatureMilliC")
+    if coolant is not None:
+        f = coolant / 1000 * 9 / 5 + 32
+        rows.append(row(f >= 225, "Coolant", f"{f:.0f}°F"))
+    battery = value("batteryMilliVolts")
+    if battery is not None:
+        rows.append(row(battery < 12000, "Battery", f"{battery / 1000:.1f}V"))
+    return ["", "🧰 <b>VEHICLE HEALTH</b>", LINE, "", *rows] if rows else []
+
+
+def build_card(
+    title: str,
+    vehicle_name: str | None,
+    when: datetime | None,
+    tz: ZoneInfo,
+    stats: dict,
+    safety: dict | None,
+    position: tuple[float, float] | None = None,
+    details: list[str] | None = None,
+    extra: list[str] | None = None,
+    driver: str | None = None,
+) -> str:
+    safety = safety or {}
+    lines = [f"🟥 <b>{escape(title.upper())}</b>", LINE]
+    if vehicle_name:
+        lines.append(f"🚛 <b>Unit:</b> <u>{escape(str(vehicle_name))}</u>")
+    if driver:
+        lines.append(f"👤 <b>Driver:</b> <i>{escape(driver)}</i>")
+    lines.append(f"📝 <b>Event:</b> <i>{escape(title)}</i>")
+    if when:
+        lines.append(f"🕒 <b>Time:</b> <i>{event_time(when, tz)}</i>")
+
+    gps = stats.get("gps") or {}
+    place = safety.get("location") or {}
+    address = (gps.get("reverseGeo") or {}).get("formattedLocation")
+    if not address and isinstance(place.get("address"), dict):
+        a = place["address"]
+        street = " ".join(str(a[k]) for k in ("streetNumber", "street") if a.get(k))
+        address = ", ".join(str(x) for x in (street, a.get("city"), a.get("state")) if x)
+    if address:
+        lines.append(f"📍 <b>Location:</b> <i>{escape(address)}</i>")
+    else:
+        pos = position or find_latlon(place) or find_latlon(gps)
+        if pos:
+            lines.append(f'📍 <b>Location:</b> <a href="https://www.google.com/maps?q={pos[0]},{pos[1]}">{pos[0]:.5f}, {pos[1]:.5f}</a>')
+
+    context = label_names(safety.get("contextLabels"))
+    if context:
+        lines.append(f"🏷 <b>Context:</b> <i>{escape(', '.join(context))}</i>")
+    info = list(details or [])
+    g = safety.get("maxAccelerationGForce")
+    if isinstance(g, (int, float)) and g:
+        info.insert(0, f"{g:.2f} g")
+    if info:
+        lines.append(f"🔎 <b>Details:</b> <i>{escape('; '.join(info))}</i>")
+
+    lines += health_lines(stats)
+    lines += extra or []
+    lines += ["", "<i>Source: Samsara</i>"]
+    return "\n".join(lines)
+
+
 async def build_event_message(payload: dict, sam: Samsara, tz: ZoneInfo) -> str:
     event_type = payload.get("eventType") or "Event"
     data = payload.get("data") or {}
@@ -335,46 +461,43 @@ async def build_event_message(payload: dict, sam: Samsara, tz: ZoneInfo) -> str:
     if event_type == "AlertIncident":
         title = descriptions[0] if descriptions else "Alert"
     else:
-        title = event_type
+        title = humanize(event_type)
 
     found: dict = {}
     scan(data, found)
-    v, d = found.get("vehicle") or {}, found.get("driver") or {}
+    v = found.get("vehicle") or {}
     vehicle_id = str(v["id"]) if v.get("id") else None
     vehicle_name = v.get("name")
-    driver_name = d.get("name")
 
-    if vehicle_id and not vehicle_name:
-        try:
-            vehicle_name = ((await sam.vehicles()).get(vehicle_id) or {}).get("name")
-        except SamsaraError:
-            pass
-    if vehicle_id and not driver_name:
-        center = when or datetime.now(timezone.utc)
-        try:
-            driver_name = await sam.driver_name(vehicle_id, center - timedelta(minutes=10), center + timedelta(minutes=1))
-        except SamsaraError as exc:
-            log.info("Haydovchini topib bo'lmadi: %s", exc)
-    driver_name = driver_name or (v.get("staticAssignedDriver") or {}).get("name")
+    driver = (found.get("driver") or {}).get("name")
+    stats: dict = {}
+    safety: dict | None = None
+    if vehicle_id:
+        if not driver:
+            center = when or datetime.now(timezone.utc)
+            try:
+                driver = await sam.driver_name(vehicle_id, center - timedelta(minutes=10), center + timedelta(minutes=1))
+            except SamsaraError as exc:
+                log.info("Haydovchini topib bo'lmadi: %s", exc)
+        driver = driver or (v.get("staticAssignedDriver") or {}).get("name")
+        if not vehicle_name:
+            try:
+                vehicle_name = ((await sam.vehicles()).get(vehicle_id) or {}).get("name")
+            except SamsaraError:
+                pass
+        if when and any(w in title.lower() for w in SAFETY_WORDS):
+            safety = await sam.safety_event(vehicle_id, when)
+            if safety is None:  # Samsara'da event biroz kechikib paydo bo'lishi mumkin
+                await asyncio.sleep(20)
+                safety = await sam.safety_event(vehicle_id, when)
+        stats = await sam.vehicle_stats(vehicle_id, when)
 
-    lines = [f"🚨 <b>{escape(title)}</b>", ""]
-    if vehicle_label(vehicle_name):
-        lines.append(f"🚚 <b>{L['vehicle']}:</b> {escape(vehicle_label(vehicle_name))}")
-    if driver_name:
-        lines.append(f"👤 <b>{L['driver']}:</b> {escape(driver_name)}")
-    if when:
-        lines.append(f"🕒 <b>{L['time']}:</b> {fmt_time(when, tz)}")
-        lines.append(f"📅 <b>{L['date']}:</b> {fmt_date(when, tz)}")
-    pos = find_latlon(data)
-    if pos:
-        lines.append(f'📍 <b>{L["place"]}:</b> <a href="https://www.google.com/maps?q={pos[0]},{pos[1]}">{L["map"]}</a>')
-    for extra in descriptions[1:]:
-        lines.append(f"📝 {escape(extra)}")
-    extras: list[tuple[str, Any]] = []
-    leaves(data, extras)
-    for k, val in extras[:12]:
-        lines.append(f"• {escape(humanize(k))}: {escape(str(val)[:150])}")
-    return "\n".join(lines)
+    details = descriptions[1:]
+    if event_type != "AlertIncident":
+        extras: list[tuple[str, Any]] = []
+        leaves(data, extras)
+        details = [f"{humanize(k)}: {str(val)[:150]}" for k, val in extras[:12]]
+    return build_card(title, vehicle_name, when, tz, stats, safety, find_latlon(data), details, driver=driver)
 
 
 def group_media(items: list[dict]) -> list[list[dict]]:
@@ -391,35 +514,37 @@ def media_key(m: dict) -> str:
     return "|".join(str(m.get(k) or "") for k in keys)
 
 
-def build_video_message(group: list[dict], vehicle_name: str | None, driver_name: str | None, tz: ZoneInfo) -> str:
+def camera_name(m: dict) -> str:
+    source = m.get("input") or ""
+    if source in CAMERA_NAMES:
+        return CAMERA_NAMES[source]
+    if "rear" in f"{source} {m.get('cameraRole') or ''}".lower():
+        return "Orqa kamera"
+    return m.get("cameraRole") or source or L["video"]
+
+
+def build_video_message(
+    group: list[dict], vehicle_name: str | None, tz: ZoneInfo, stats: dict | None = None, safety: dict | None = None,
+    driver: str | None = None,
+) -> str:
     start = parse_time(group[0].get("startTime"))
-    end = parse_time(group[0].get("endTime"))
-    lines = ["🎥 <b>Video tayyor</b>", ""]
-    if vehicle_label(vehicle_name):
-        lines.append(f"🚚 <b>{L['vehicle']}:</b> {escape(vehicle_label(vehicle_name))}")
-    if driver_name:
-        lines.append(f"👤 <b>{L['driver']}:</b> {escape(driver_name)}")
-    if start:
-        lines.append(f"🕒 <b>{L['time']}:</b> {fmt_time(start, tz)}" + (f" ({int((end - start).total_seconds())} s)" if end else ""))
-        lines.append(f"📅 <b>{L['date']}:</b> {fmt_date(start, tz)}")
-    reasons = sorted({m["triggerReason"] for m in group if m.get("triggerReason")})
-    if reasons:
-        lines.append(f"🏷 <b>{L['source']}:</b> {escape(', '.join(reasons))}")
-    lines.append("")
+    titles = label_names((safety or {}).get("behaviorLabels"))
+    lines = [""]
     expiry = None
     linked = 0
     for m in group:
         info = m.get("urlInfo") or {}
         if info.get("url"):
             linked += 1
-            name = CAMERA_NAMES.get(m.get("input") or "", m.get("input") or L["video"])
+            name = camera_name(m)
             lines.append(f'▶️ <a href="{escape(info["url"], quote=True)}">{escape(name)}</a>')
             expiry = expiry or parse_time(info.get("urlExpiryTime"))
     if not linked:
         lines.append(f"⚠️ {L['no_link']}")
     if expiry:
         lines.append(f"⌛ {L['expires']}: {fmt_time(expiry, tz)} ({expiry.astimezone(tz).strftime('%m/%d')})")
-    return "\n".join(lines)
+    title = titles[0] if titles else "Video"
+    return build_card(title, vehicle_name, start, tz, stats or {}, safety, extra=lines, driver=driver)
 
 
 # ----------------------------------------------------------------- video kuzatuvchi
@@ -447,7 +572,9 @@ async def send_media(items: list[dict], sam: Samsara, tg: Telegram, tz: ZoneInfo
             continue
         vid = str(new[0].get("vehicleId"))
         veh = vehicles.get(vid) or {}
-        start, end = parse_time(new[0].get("startTime")), parse_time(new[0].get("endTime"))
+        start = parse_time(new[0].get("startTime"))
+        stats = await sam.vehicle_stats(vid, start)
+        end = parse_time(new[0].get("endTime"))
         driver = None
         if start and end:
             try:
@@ -455,7 +582,10 @@ async def send_media(items: list[dict], sam: Samsara, tg: Telegram, tz: ZoneInfo
             except SamsaraError as exc:
                 log.info("Haydovchini topib bo'lmadi: %s", exc)
         driver = driver or (veh.get("staticAssignedDriver") or {}).get("name")
-        if await tg.send(build_video_message(new, veh.get("name"), driver, tz)):
+        safety = None
+        if start and any(m.get("triggerReason") == "safetyEvent" for m in new):
+            safety = await sam.safety_event(vid, start)
+        if await tg.send(build_video_message(new, veh.get("name"), tz, stats, safety, driver)):
             for m in new:
                 seen.add(media_key(m))
         else:
@@ -490,6 +620,115 @@ async def watch_videos(app: FastAPI) -> None:
         except Exception:
             log.exception("Video tekshiruvi kutilmagan xato")
         await asyncio.sleep(s.poll_seconds)
+
+
+# ----------------------------------------------------------------- kunlik hisobot va /unit
+async def build_report(sam: Samsara, tz: ZoneInfo, now: datetime | None = None) -> str:
+    """Oxirgi 24 soat: hodisalar, haydovchilar va yoqilg'isi / DEF kam mashinalar."""
+    now = now or datetime.now(timezone.utc)
+    lines = ["📊 <b>KUNLIK HISOBOT</b>", LINE, f"<i>Oxirgi 24 soat, {event_time(now, tz)}</i>", ""]
+    try:
+        pages = await sam.pages("/safety-events/stream", [
+            ("startTime", to_iso(now - timedelta(hours=24))),
+            ("endTime", to_iso(now)),
+            ("queryByTimeField", "createdAtTime"),
+            ("includeDriver", "true"),
+        ])
+        events = [e for p in pages for e in (p.get("data") or []) if e.get("eventState") != "dismissed"]
+        kinds = Counter(name for e in events for name in label_names(e.get("behaviorLabels")))
+        drivers = Counter((e.get("driver") or {}).get("name") for e in events)
+        drivers.pop(None, None)
+        lines.append(f"🚨 <b>Hodisalar:</b> {len(events)}")
+        lines += [f"• {escape(k)}: {n}" for k, n in kinds.most_common(10)]
+        if drivers:
+            lines += ["", "👤 <b>Eng ko'p hodisa:</b>"]
+            lines += [f"• {escape(k)}: {n}" for k, n in drivers.most_common(5)]
+    except SamsaraError as exc:
+        log.warning("Hisobot: hodisalar olinmadi: %s", exc)
+        lines.append("⚠️ Hodisalarni olib bo'lmadi")
+
+    try:
+        pages = await sam.pages("/fleet/vehicles/stats", [("types", "fuelPercents,defLevelMilliPercent")])
+        low = []
+        for v in (v for p in pages for v in (p.get("data") or [])):
+            fuel = (v.get("fuelPercent") or v.get("fuelPercents") or {}).get("value")
+            def_level = (v.get("defLevelMilliPercent") or {}).get("value")
+            bad = []
+            if fuel is not None and fuel <= LOW_FUEL:
+                bad.append(f"Fuel {fuel:.0f}%")
+            if def_level is not None and def_level <= LOW_DEF * 1000:
+                bad.append(f"DEF {def_level / 1000:.0f}%")
+            if bad:
+                low.append(f"• {escape(str(v.get('name') or v.get('id')))}: {', '.join(bad)}")
+        lines += ["", "⛽ <b>Yoqilg'i / DEF kam:</b>", *(sorted(low) or ["• Yo'q"])]
+    except SamsaraError as exc:
+        log.warning("Hisobot: ko'rsatkichlar olinmadi: %s", exc)
+        lines += ["", "⚠️ Yoqilg'i va DEF ma'lumotini olib bo'lmadi"]
+    return "\n".join(lines)
+
+
+def next_report_time(now: datetime, tz: ZoneInfo, hour: int) -> datetime:
+    local = now.astimezone(tz)
+    target = local.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if target <= local:
+        target += timedelta(days=1)
+    return target
+
+
+async def daily_report(app: FastAPI) -> None:
+    s = app.state
+    while True:
+        target = next_report_time(datetime.now(timezone.utc), s.tz, s.report_hour)
+        while (left := (target.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()) > 0:
+            await asyncio.sleep(min(left, 300))
+        try:
+            if not await s.tg.send(await build_report(s.sam, s.tz)):
+                log.error("Kunlik hisobot yuborilmadi")
+        except Exception:
+            log.exception("Kunlik hisobot xatosi")
+
+
+async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
+    wanted = query.lstrip("#").strip().lower()
+    try:
+        vehicles = await sam.vehicles()
+    except SamsaraError:
+        return "⚠️ Samsara'dan ma'lumot olib bo'lmadi"
+    match = next(((i, v) for i, v in vehicles.items() if str(v.get("name", "")).lstrip("#").strip().lower() == wanted), None)
+    if not match:
+        return f"❓ Mashina topilmadi: {escape(query[:50])}"
+    vid, veh = match
+    now = datetime.now(timezone.utc)
+    driver = None
+    try:
+        driver = await sam.driver_name(vid, now - timedelta(minutes=10), now)
+    except SamsaraError as exc:
+        log.info("Haydovchini topib bo'lmadi: %s", exc)
+    driver = driver or (veh.get("staticAssignedDriver") or {}).get("name")
+    stats = await sam.vehicle_stats(vid, None)
+    gps = stats.get("gps") or {}
+
+    lines = [f"🚛 <b>Unit:</b> <u>{escape(str(veh.get('name')))}</u>"]
+    lines.append(f"👤 <b>Driver:</b> <i>{escape(driver or 'nomaʼlum')}</i>")
+    address = (gps.get("reverseGeo") or {}).get("formattedLocation")
+    pos = find_latlon(gps)
+    if pos:
+        lines.append(f'📍 <b>Location:</b> <a href="https://www.google.com/maps?q={pos[0]},{pos[1]}">{escape(address or "Xarita")}</a>')
+    elif address:
+        lines.append(f"📍 <b>Location:</b> <i>{escape(address)}</i>")
+    if isinstance(gps.get("speedMilesPerHour"), (int, float)):
+        lines.append(f"🏎 <b>Speed:</b> {gps['speedMilesPerHour']:.0f} mph")
+    seen_at = parse_time(gps.get("time"))
+    if seen_at:
+        lines.append(f"🕒 <b>Updated:</b> <i>{event_time(seen_at, tz)}</i>")
+    return "\n".join(lines + health_lines(stats))
+
+
+def chat_allowed(s: Any, chat: dict) -> bool:
+    ids = {str(chat.get("id"))}
+    if chat.get("username"):
+        ids.add("@" + chat["username"])
+    return bool(ids & s.allowed_chats)
 
 
 class Health:
@@ -547,8 +786,20 @@ async def handle_update(s: Any, update: dict, bot_username: str | None) -> None:
     cmd, _, mention = text.split()[0].partition("@")
     if mention and bot_username and mention.lower() != bot_username.lower():
         return  # boshqa botga yozilgan buyruq
-    if cmd.lower() in ("/start", "/status"):
+    cmd = cmd.lower()
+    if cmd in ("/start", "/status"):
         await s.tg.send(status_text(s), chat_id=chat_id)
+    elif cmd in ("/unit", "/report"):
+        # joylashuv va haydovchi ma'lumoti faqat ruxsat berilgan chatlarga
+        if not chat_allowed(s, msg.get("chat") or {}):
+            log.info("Ruxsatsiz chatdan %s: chat id %s", cmd, chat_id)
+            return
+        if cmd == "/report":
+            await s.tg.send(await build_report(s.sam, s.tz), chat_id=chat_id)
+            return
+        query = " ".join(text.split()[1:])
+        reply = await build_unit_message(s.sam, s.tz, query) if query else "Mashina raqamini yozing: /unit 880"
+        await s.tg.send(reply, chat_id=chat_id)
 
 
 async def listen_commands(app: FastAPI) -> None:
@@ -632,6 +883,13 @@ async def lifespan(app: FastAPI):
     s.lookback_hours = int(os.environ.get("VIDEO_LOOKBACK_HOURS", "72"))
     s.reasons = [r.strip() for r in os.environ.get("VIDEO_TRIGGER_REASONS", "videoRetrieval,api,safetyEvent").split(",") if r.strip()]
 
+    extra_chats = os.environ.get("ALLOWED_CHAT_IDS", "").split(",")
+    s.allowed_chats = {c.strip() for c in [s.tg.chat_id, *extra_chats] if c.strip()}
+    s.report_hour = int(os.environ.get("DAILY_REPORT_HOUR", "7"))  # -1 = o'chirilgan
+    report_task = None
+    if 0 <= s.report_hour <= 23:
+        report_task = asyncio.create_task(daily_report(app), name="daily-report")
+
     task = None
     if s.poll_seconds > 0:
         task = asyncio.create_task(watch_videos(app), name="video-watcher")
@@ -648,7 +906,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        for t in (task, ping_task, cmd_task):
+        for t in (task, ping_task, cmd_task, report_task):
             if t:
                 t.cancel()
         await http.aclose()
