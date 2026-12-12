@@ -214,6 +214,19 @@ class Samsara:
             return r.json()
         raise SamsaraError(None, "noma'lum xato")
 
+    async def post(self, path: str, body: dict) -> dict:
+        try:
+            r = await self.http.post(self.base + path, json=body, headers=self.headers)
+        except httpx.HTTPError as exc:
+            raise SamsaraError(None, f"tarmoq xatosi {type(exc).__name__}")
+        if r.status_code >= 400:
+            try:
+                msg = str(r.json().get("message"))[:200]
+            except ValueError:
+                msg = r.reason_phrase
+            raise SamsaraError(r.status_code, msg)
+        return r.json()
+
     async def pages(self, path: str, params: list[tuple[str, str]]) -> list[dict]:
         out, cursor = [], None
         for _ in range(200):
@@ -292,6 +305,24 @@ class Samsara:
             return abs((t - when).total_seconds()) if t else float("inf")
 
         return min(events, key=distance) if events else None
+
+    async def media_range(self, vehicle_id: str, start: datetime, end: datetime) -> list[dict]:
+        """Berilgan oraliqdagi (24 soatgacha) bulutga yuklangan videolar, sababidan qat'i nazar."""
+        params = [("vehicleIds", vehicle_id), ("startTime", to_iso(start)), ("endTime", to_iso(end))]
+        pages = await self.pages("/cameras/media", params)
+        return [m for p in pages for m in ((p.get("data") or {}).get("media") or [])]
+
+    async def request_video(self, vehicle_id: str, start: datetime, end: datetime) -> str | None:
+        """Kameradan yuklashni so'raydi. Tayyor bo'lgach video kuzatuvchi o'zi yuboradi."""
+        body = {
+            "vehicleId": vehicle_id,
+            "startTime": to_iso(start),
+            "endTime": to_iso(end),
+            "mediaType": "videoHighRes",
+            "inputs": ["dashcamRoadFacing", "dashcamDriverFacing"],
+        }
+        data = await self.post("/cameras/media/retrieval", body)
+        return str((data.get("data") or {}).get("retrievalId") or "") or None
 
     async def media(
         self, vehicle_ids: list[str], start: datetime, end: datetime, reasons: list[str], after: datetime
@@ -535,7 +566,9 @@ def windows(now: datetime, hours: int) -> list[tuple[datetime, datetime]]:
     return out
 
 
-async def send_media(items: list[dict], sam: Samsara, tg: Telegram, tz: ZoneInfo, seen: Seen) -> bool:
+async def send_media(
+    items: list[dict], sam: Samsara, tg: Telegram, tz: ZoneInfo, seen: Seen, chat_id: str | int | None = None
+) -> bool:
     """Yangi videolarni yuboradi. Hammasi muvaffaqiyatli bo'lsa True."""
     ok = True
     vehicles: dict[str, dict] = {}
@@ -562,7 +595,7 @@ async def send_media(items: list[dict], sam: Samsara, tg: Telegram, tz: ZoneInfo
         safety = None
         if start and any(m.get("triggerReason") == "safetyEvent" for m in new):
             safety = await sam.safety_event(vid, start)
-        if await tg.send(build_video_message(new, veh.get("name"), tz, gps, safety, driver)):
+        if await tg.send(build_video_message(new, veh.get("name"), tz, gps, safety, driver), chat_id=chat_id):
             for m in new:
                 seen.add(media_key(m))
         else:
@@ -648,12 +681,9 @@ async def daily_report(app: FastAPI) -> None:
             log.exception("Kunlik hisobot xatosi")
 
 
-async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
+def find_vehicle(vehicles: dict[str, dict], query: str) -> tuple[str, dict] | str:
+    """Mashinani topadi; topilmasa yoki noaniq bo'lsa tayyor javob matnini qaytaradi."""
     wanted = query.lstrip("#").strip().lower()
-    try:
-        vehicles = await sam.vehicles()
-    except SamsaraError:
-        return "⚠️ Samsara'dan ma'lumot olib bo'lmadi"
 
     def tokens(name: str) -> list[str]:
         return re.findall(r"[\w]+", name.lower())
@@ -676,7 +706,96 @@ async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
         return "Bir nechta mashina mos keldi, aniqroq yozing:\n" + "\n".join(
             f"• {escape(str(v.get('name')))}" for _, v in hits[:10]
         )
-    match = hits[0]
+    return hits[0]
+
+
+VIDEO_CMD = re.compile(
+    r"^(?P<q>.+?)\s+(?P<d>\d{1,2}[./]\d{1,2}[./]\d{4}|\d{4}-\d{2}-\d{2})\s+"
+    r"(?P<t1>\d{1,2}:\d{2})\s*(?:to|-|–|dan)?\s*(?P<t2>\d{1,2}:\d{2})$",
+    re.I,
+)
+VIDEO_USAGE = "Namuna: /video 880 12.12.2026 11:00 12:00\n(vaqt {tz} bo'yicha, ko'pi bilan 24 soat)"
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_video_args(args: str, tz: ZoneInfo) -> tuple[str, datetime, datetime] | str:
+    m = VIDEO_CMD.match(args.strip())
+    if not m:
+        return VIDEO_USAGE.format(tz=tz.key)
+    d = m["d"]
+    try:
+        if "-" in d:
+            day = datetime.strptime(d, "%Y-%m-%d")
+        else:
+            day = datetime.strptime(d.replace("/", "."), "%d.%m.%Y")
+        t1 = datetime.strptime(m["t1"], "%H:%M")
+        t2 = datetime.strptime(m["t2"], "%H:%M")
+    except ValueError:
+        return "Sana yoki vaqt noto'g'ri.\n" + VIDEO_USAGE.format(tz=tz.key)
+    start = day.replace(hour=t1.hour, minute=t1.minute, tzinfo=tz).astimezone(timezone.utc)
+    end = day.replace(hour=t2.hour, minute=t2.minute, tzinfo=tz).astimezone(timezone.utc)
+    if end <= start:
+        return "Tugash vaqti boshlanishidan keyin bo'lsin.\n" + VIDEO_USAGE.format(tz=tz.key)
+    if end - start > timedelta(hours=24):
+        return "Oraliq 24 soatdan oshmasin."
+    if start > utcnow():
+        return "Bu vaqt hali kelmagan."
+    return m["q"], start, end
+
+
+async def video_command(s: Any, args: str, chat_id: Any) -> None:
+    parsed = parse_video_args(args, s.tz)
+    if isinstance(parsed, str):
+        await s.tg.send(parsed, chat_id=chat_id)
+        return
+    query, start, end = parsed
+    try:
+        found = find_vehicle(await s.sam.vehicles(), query)
+    except SamsaraError:
+        await s.tg.send("⚠️ Samsara'dan ma'lumot olib bo'lmadi", chat_id=chat_id)
+        return
+    if isinstance(found, str):
+        await s.tg.send(found, chat_id=chat_id)
+        return
+    vid, veh = found
+    name = escape(str(veh.get("name")))
+    span = f"{event_time(start, s.tz)} – {end.astimezone(s.tz).strftime('%I:%M %p').lstrip('0')}"
+    try:
+        items = [m for m in await s.sam.media_range(vid, start, end) if m.get("mediaType") in VIDEO_TYPES]
+    except SamsaraError as exc:
+        await s.tg.send(f"⚠️ Videolarni olib bo'lmadi: {escape(str(exc))}", chat_id=chat_id)
+        return
+    if items:
+        await s.tg.send(f"🎞 <b>{name}</b>: {span}\nTopildi: {len({media_key(m) for m in items})} ta video", chat_id=chat_id)
+        await send_media(items, s.sam, s.tg, s.tz, Seen(), chat_id=chat_id)
+        return
+    try:
+        await s.sam.request_video(vid, start, end)
+    except SamsaraError as exc:
+        hint = ""
+        if exc.status in (401, 403):
+            hint = "\nTokenda <b>Write Media Retrieval</b> ruxsatini yoqing."
+        await s.tg.send(f"⚠️ Tayyor video yo'q, yuklashni so'rab bo'lmadi: {escape(str(exc))}{hint}", chat_id=chat_id)
+        return
+    await s.tg.send(
+        f"📥 <b>{name}</b>: {span}\nTayyor video topilmadi. Samsara'dan kameradan yuklashni so'radim.\n"
+        "Bir necha daqiqada havolalar guruhga o'zi keladi (mashina o'chiq bo'lsa, yoqilgandan keyin).",
+        chat_id=chat_id,
+    )
+
+
+async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
+    try:
+        vehicles = await sam.vehicles()
+    except SamsaraError:
+        return "⚠️ Samsara'dan ma'lumot olib bo'lmadi"
+    result = find_vehicle(vehicles, query)
+    if isinstance(result, str):
+        return result
+    match = result
     vid, veh = match
     now = datetime.now(timezone.utc)
     driver = None
@@ -776,10 +895,13 @@ async def handle_update(s: Any, update: dict, bot_username: str | None) -> None:
     cmd = cmd.lower()
     if cmd in ("/start", "/status"):
         await s.tg.send(status_text(s), chat_id=chat_id)
-    elif cmd in ("/unit", "/report"):
+    elif cmd in ("/unit", "/report", "/video"):
         # joylashuv va haydovchi ma'lumoti faqat ruxsat berilgan chatlarga
         if not chat_allowed(s, msg.get("chat") or {}):
             log.info("Ruxsatsiz chatdan %s: chat id %s", cmd, chat_id)
+            return
+        if cmd == "/video":
+            await video_command(s, text.partition(" ")[2], chat_id)
             return
         if cmd == "/report":
             await s.tg.send(await build_report(s.sam, s.tz), chat_id=chat_id)
