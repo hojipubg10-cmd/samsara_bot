@@ -460,6 +460,61 @@ def build_card(
     return "\n".join(lines)
 
 
+KPH = 0.621371
+
+
+def speeding_info(data: dict) -> dict | None:
+    """Alert ichidan tezlik ma'lumotini oladi (mph). Tezlik alerti bo'lmasa None."""
+    strings: list[str] = []
+    leafs: list[tuple[str, Any]] = []
+    leaves(data, leafs)
+    for c in data.get("conditions") or []:
+        strings += [str(c.get("description") or "")]
+    strings += [str(v) for _, v in leafs if isinstance(v, str)]
+    text = " ".join(strings)
+    if "speed" not in text.lower() and not any("speed" in k.lower() for k, _ in leafs):
+        return None
+
+    info: dict[str, float] = {}
+
+    def to_mph(num: float, unit: str) -> float:
+        return num * KPH if unit.lower().startswith(("k", "km")) else num
+
+    if m := re.search(r"above speed limit by ([\d.]+)\s*(mph|km/h|kph)", text, re.I):
+        info["over"] = to_mph(float(m[1]), m[2])
+    if m := re.search(r"currently ([\d.]+)\s*(mph|km/h|kph)", text, re.I):
+        info["current"] = to_mph(float(m[1]), m[2])
+    for k, v in leafs:
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            continue
+        key = k.lower()
+        if "speed" not in key and "limit" not in key:
+            continue
+        mult = KPH if ("kph" in key or "kilometer" in key) else 1.0
+        if "limit" in key and "over" not in key and "above" not in key:
+            info.setdefault("limit", v * mult)
+        elif "over" in key or "above" in key or "exceed" in key:
+            info.setdefault("over", v * mult)
+        elif "current" in key or "max" in key or key in ("speed", "speedmph"):
+            info.setdefault("current", v * mult)
+    if "over" not in info and "current" in info and "limit" in info:
+        info["over"] = info["current"] - info["limit"]
+    if "limit" not in info and "current" in info and "over" in info:
+        info["limit"] = info["current"] - info["over"]
+    return info or None
+
+
+def speeding_title(info: dict | None, fallback: str) -> tuple[str, list[str]]:
+    if not info or "over" not in info:
+        return fallback, []
+    parts = []
+    if "current" in info:
+        parts.append(f"{info['current']:.0f} mph")
+    if "limit" in info:
+        parts.append(f"limit {info['limit']:.0f} mph")
+    return f"Speeding +{info['over']:.0f} mph", ([", ".join(parts)] if parts else [])
+
+
 async def build_event_message(payload: dict, sam: Samsara, tz: ZoneInfo) -> str:
     event_type = payload.get("eventType") or "Event"
     data = payload.get("data") or {}
@@ -470,6 +525,8 @@ async def build_event_message(payload: dict, sam: Samsara, tz: ZoneInfo) -> str:
         title = descriptions[0] if descriptions else "Alert"
     else:
         title = humanize(event_type)
+    speed = speeding_info(data) if event_type == "AlertIncident" else None
+    title, speed_details = speeding_title(speed, title)
 
     found: dict = {}
     scan(data, found)
@@ -493,14 +550,14 @@ async def build_event_message(payload: dict, sam: Samsara, tz: ZoneInfo) -> str:
                 vehicle_name = ((await sam.vehicles()).get(vehicle_id) or {}).get("name")
             except SamsaraError:
                 pass
-        if when and any(w in title.lower() for w in SAFETY_WORDS):
+        if when and not speed and any(w in title.lower() for w in SAFETY_WORDS):
             safety = await sam.safety_event(vehicle_id, when)
             if safety is None:  # Samsara'da event biroz kechikib paydo bo'lishi mumkin
                 await asyncio.sleep(20)
                 safety = await sam.safety_event(vehicle_id, when)
         gps = await sam.location(vehicle_id, when)
 
-    details = descriptions[1:]
+    details = speed_details or descriptions[1:]
     if event_type != "AlertIncident":
         extras: list[tuple[str, Any]] = []
         leaves(data, extras)
