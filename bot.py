@@ -661,7 +661,10 @@ async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
     now = datetime.now(timezone.utc)
     driver = None
     try:
-        found = await sam.driver_assignment(vid, now - timedelta(days=7), now)
+        # Samsara oraliq 7 kundan oshmasligini talab qiladi, shuning uchun 7 kunga sal yetmaydi
+        found = await sam.driver_assignment(vid, now - timedelta(days=6, hours=23), now)
+        if not found:  # katta oraliq rad etilgan bo'lsa, qisqaroq urinib ko'ramiz
+            found = await sam.driver_assignment(vid, now - timedelta(days=1), now)
         if found:
             driver = found["driver"]["name"]
             ended = parse_time(found.get("endTime"))
