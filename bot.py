@@ -654,9 +654,29 @@ async def build_unit_message(sam: Samsara, tz: ZoneInfo, query: str) -> str:
         vehicles = await sam.vehicles()
     except SamsaraError:
         return "⚠️ Samsara'dan ma'lumot olib bo'lmadi"
-    match = next(((i, v) for i, v in vehicles.items() if str(v.get("name", "")).lstrip("#").strip().lower() == wanted), None)
-    if not match:
-        return f"❓ Mashina topilmadi: {escape(query[:50])}"
+
+    def tokens(name: str) -> list[str]:
+        return re.findall(r"[\w]+", name.lower())
+
+    # nomi "#880 Ali Valiyev" kabi bo'lishi mumkin, shuning uchun aniq mos kelishidan boshlab kengaytiramiz
+    hits: list[tuple[str, dict]] = []
+    for test in (
+        lambda n: n.lstrip("#").strip().lower() == wanted,
+        lambda n: tokens(n)[:1] == tokens(wanted)[:1] and bool(tokens(wanted)),
+        lambda n: bool(tokens(wanted)) and all(t in tokens(n) for t in tokens(wanted)),
+    ):
+        hits = [(i, v) for i, v in vehicles.items() if test(str(v.get("name", "")))]
+        if hits:
+            break
+    if not hits:
+        names = sorted(str(v.get("name")) for v in vehicles.values() if v.get("name"))
+        shown = "\n".join(f"• {escape(n)}" for n in names[:20])
+        return f"❓ Mashina topilmadi: {escape(query[:50])}\n\nMavjud mashinalar:\n{shown}"
+    if len(hits) > 1:
+        return "Bir nechta mashina mos keldi, aniqroq yozing:\n" + "\n".join(
+            f"• {escape(str(v.get('name')))}" for _, v in hits[:10]
+        )
+    match = hits[0]
     vid, veh = match
     now = datetime.now(timezone.utc)
     driver = None
